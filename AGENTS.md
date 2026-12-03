@@ -39,3 +39,21 @@ Changes must work across these environments:
 
 - UMD bundles use webpack `export: 'default'`; expose named exports as static properties on the default class (see `src/index.full.ts`).
 - `getElementsByTagName` returns live HTMLCollections. Use `Array.from()` before mutating the DOM.
+
+## Fork maintenance
+
+This is the `vobcodee/defuddle` fork of `kepano/defuddle` (remote `upstream`). To sync:
+
+1. `git fetch upstream && git merge upstream/main`
+2. Preserve the vercel/deployment-only settings from the fork — they have no upstream counterpart, so keep them on any conflict:
+   - `docs/vercel-deployment.md` (Vercel deploy doc)
+   - `pnpm-lock.yaml` (Vercel build uses pnpm; upstream ships only `package-lock.json`)
+   - `.gitignore`: the `# ShipStudio metadata` / `.shipstudio/` lines — if `.gitignore` conflicts, union both sides.
+3. Verify after the merge:
+   - `npm ci && npx vitest run` (root)
+   - `cd website && npm ci && npx vitest run` (website tests fail with import errors until website deps are installed)
+   - `npm run lint:unused && npm run lint:extractor-names && npm run lint:innerhtml`
+   - `npm run build && npm run size` (`size` and `lint:extractor-names` read `dist/index.js`, so they need a fresh build)
+4. Push the merge: `git push origin main`.
+
+Session history for past syncs lives in `reports/` (e.g. `reports/work-report-2026-12-03_1637.md`); add a report there after each sync.
