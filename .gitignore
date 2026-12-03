@@ -11,3 +11,4 @@ website/public/build/
 
 # ShipStudio metadata
 .shipstudio/
+.vercel
