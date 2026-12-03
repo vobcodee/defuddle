@@ -24,6 +24,11 @@ function getHrefFragment(anchor: any): string {
 
 type FootnoteData = { content: any; originalId: string; refs: string[] };
 type FootnoteCollection = Record<number, FootnoteData>;
+
+function nextFootnoteNumber(...collections: FootnoteCollection[]): number {
+	return Math.max(0, ...collections.flatMap(collection => Object.keys(collection).map(Number))) + 1;
+}
+
 type CollectState = {
 	footnotes: FootnoteCollection;
 	processedIds: Set<string>;
@@ -100,6 +105,8 @@ const INLINE_REF_EXTRACTORS: Array<{ selector: string; extract: (el: any) => str
 class FootnoteHandler {
 	private doc: any;
 	private pendingRemovals: any[] = [];
+	// References already pointing at a collected footnote, so matching must skip them.
+	private createdRefs = new Set<any>();
 
 	constructor(doc: any) {
 		this.doc = doc;
@@ -109,10 +116,17 @@ class FootnoteHandler {
 		return refsLength > 0 ? `fnref:${footnoteNumber}-${refsLength + 1}` : `fnref:${footnoteNumber}`;
 	}
 
-	private mergeFootnotes(target: FootnoteCollection, source: FootnoteCollection): void {
+	// Each collector numbers from 1, so a footnote whose number is taken moves to the end.
+	// One already collected under the same id is a duplicate.
+	private mergeFootnotes(target: FootnoteCollection, source: FootnoteCollection, reserved: FootnoteCollection): void {
+		const ids = new Set(Object.values(target).map(data => data.originalId.toLowerCase()));
 		for (const [num, data] of Object.entries(source)) {
-			const n = parseInt(num);
-			if (!target[n]) target[n] = data;
+			const id = data.originalId.toLowerCase();
+			if (ids.has(id)) continue;
+			let n = parseInt(num);
+			if (target[n] || reserved[n]) n = nextFootnoteNumber(target, reserved);
+			target[n] = data;
+			ids.add(id);
 		}
 	}
 
@@ -318,6 +332,7 @@ class FootnoteHandler {
 			this.tryLabeledSection,
 			this.tryLooseFootnotes,
 			this.tryClassFootnote,
+			this.tryBrSeparatedFootnotes,
 		];
 		for (const fallback of fallbacks) {
 			if (state.count > 1) break;
@@ -401,8 +416,10 @@ class FootnoteHandler {
 			const contentDiv = element.ownerDocument.createElement('div');
 			const clone = el.cloneNode(true);
 
-			// Remove empty/numeric ID anchors (e.g. <a id="r1"></a> or <a id="r1">1.</a>)
-			const idAnchor = clone.querySelector(`a[id="${id}"]`);
+			// Remove empty or numeric ID anchors.
+			// Compare IDs directly to handle quotes and backslashes.
+			const idAnchor = Array.from(clone.querySelectorAll('a[id]'))
+				.find((a: any) => a.getAttribute('id') === id) as any;
 			if (idAnchor && (!idAnchor.textContent?.trim() || /^\d+[.)]*\s*$/.test(idAnchor.textContent.trim()))) {
 				idAnchor.remove();
 			}
@@ -576,36 +593,139 @@ class FootnoteHandler {
 			const heading = container.querySelector('h1, h2, h3, h4, h5, h6');
 			if (!heading || !FOOTNOTE_SECTION_RE.test(heading.textContent?.trim() || '')) continue;
 
-			const paragraphs: Array<{num: number; el: any}> = [];
-			container.querySelectorAll('p').forEach((p: any) => {
-				const num = this.parseFootnoteNum(p);
-				if (num !== null) paragraphs.push({ num, el: p });
-			});
-
-			if (paragraphs.length === 0) continue;
-
-			const numberedSet = new Set(paragraphs.map(p => p.el));
-			for (let i = 0; i < paragraphs.length; i++) {
-				const { num, el: defPara } = paragraphs[i];
-				const contentDiv = this.stripMarkerAndWrap(defPara);
-
-				// Collect subsequent siblings until the next numbered paragraph
-				let sibling = defPara.nextElementSibling;
-				while (sibling && !numberedSet.has(sibling)) {
-					if (sibling.textContent?.trim()) {
-						contentDiv.appendChild(sibling.cloneNode(true));
-					}
-					this.pendingRemovals.push(sibling);
-					sibling = sibling.nextElementSibling;
-				}
-
-				this.addFootnote(state, String(num), contentDiv);
-				this.pendingRemovals.push(defPara);
-			}
+			// Definitions are either numbered paragraphs or an ordered list.
+			if (!this.collectSectionParagraphs(container, state)
+				&& !this.collectSectionList(container, state)) continue;
 
 			this.pendingRemovals.push(container);
 			break;
 		}
+	}
+
+	// Several definitions packed into one block and separated by <br>, each segment
+	// opening with a named anchor:
+	//   <p><a name="one"><sup>1</sup></a> text… ↩<br><br><a name="two">…</p>
+	// Anchor names must be targeted by inline numeric links, so ordinary <br>-separated
+	// prose is not mistaken for footnotes.
+	private tryBrSeparatedFootnotes(element: any, state: CollectState): void {
+		const linkedFragments = new Set<string>();
+		element.querySelectorAll('a[href^="#"]').forEach((a: any) => {
+			if (FOOTNOTE_MARKER_RE.test(a.textContent?.trim() || '')) {
+				const fragment = getHrefFragment(a);
+				if (fragment) linkedFragments.add(fragment);
+			}
+		});
+		if (linkedFragments.size < 2) return;
+
+		for (const block of Array.from(element.querySelectorAll('p, div')) as any[]) {
+			if (!block.querySelector('br')) continue;
+
+			const defs: Array<{ id: string; nodes: any[] }> = [];
+			for (const nodes of this.splitOnBreaks(block)) {
+				const anchor = this.leadingAnchor(nodes);
+				if (!anchor) continue;
+				const id = (anchor.getAttribute('name') || anchor.id || '').toLowerCase();
+				if (!id || !linkedFragments.has(id)) continue;
+				defs.push({ id, nodes: nodes.filter((n: any) => n !== anchor) });
+			}
+
+			if (defs.length < 2) continue;
+
+			defs.forEach(({ id, nodes }) => {
+				const contentDiv = element.ownerDocument.createElement('div');
+				nodes.forEach((node: any) => contentDiv.appendChild(node.cloneNode(true)));
+				this.removeBackrefs(contentDiv);
+				this.trimLeadingWhitespace(contentDiv);
+				this.addFootnote(state, id, contentDiv);
+			});
+
+			this.pendingRemovals.push(block);
+			// Drop the divider that set the block off from the article body
+			const prev = block.previousElementSibling;
+			if (prev?.tagName.toLowerCase() === 'hr') this.pendingRemovals.push(prev);
+			return;
+		}
+	}
+
+	// Child nodes grouped into runs delimited by <br>. Consecutive breaks yield no
+	// empty runs, so <br><br> reads as a single separator.
+	private splitOnBreaks(block: any): any[][] {
+		const segments: any[][] = [];
+		let current: any[] = [];
+		for (const node of Array.from(block.childNodes) as any[]) {
+			if (isElement(node) && node.tagName.toLowerCase() === 'br') {
+				if (current.length) segments.push(current);
+				current = [];
+			} else {
+				current.push(node);
+			}
+		}
+		if (current.length) segments.push(current);
+		return segments;
+	}
+
+	// The anchor a segment opens with, ignoring leading whitespace. Returns null if
+	// the segment starts with text or any other element.
+	private leadingAnchor(nodes: any[]): any {
+		for (const node of nodes) {
+			if (isTextNode(node)) {
+				if (node.textContent?.trim()) return null;
+				continue;
+			}
+			if (!isElement(node)) continue;
+			if (node.tagName.toLowerCase() !== 'a') return null;
+			return node.hasAttribute('name') || node.id ? node : null;
+		}
+		return null;
+	}
+
+	// Section definitions as numbered paragraphs: <p><sup>N</sup> content…</p>,
+	// with any following unnumbered siblings folded into the same footnote.
+	private collectSectionParagraphs(container: any, state: CollectState): boolean {
+		const paragraphs: Array<{num: number; el: any}> = [];
+		container.querySelectorAll('p').forEach((p: any) => {
+			const num = this.parseFootnoteNum(p);
+			if (num !== null) paragraphs.push({ num, el: p });
+		});
+
+		if (paragraphs.length === 0) return false;
+
+		const numberedSet = new Set(paragraphs.map(p => p.el));
+		for (const { num, el: defPara } of paragraphs) {
+			const contentDiv = this.stripMarkerAndWrap(defPara);
+
+			// Collect subsequent siblings until the next numbered paragraph
+			let sibling = defPara.nextElementSibling;
+			while (sibling && !numberedSet.has(sibling)) {
+				if (sibling.textContent?.trim()) {
+					contentDiv.appendChild(sibling.cloneNode(true));
+				}
+				this.pendingRemovals.push(sibling);
+				sibling = sibling.nextElementSibling;
+			}
+
+			this.addFootnote(state, String(num), contentDiv);
+			this.pendingRemovals.push(defPara);
+		}
+
+		return true;
+	}
+
+	// Section definitions as an ordered list, e.g. <h4>Footnotes</h4><ol><li id="footnote-1">…</li></ol>.
+	// Items are numbered by position; the item id is kept so href-based inline refs still match.
+	private collectSectionList(container: any, state: CollectState): boolean {
+		const list = container.querySelector('ol');
+		if (!list) return false;
+
+		const items = (Array.from(list.children) as any[])
+			.filter((el: any) => el.tagName?.toLowerCase() === 'li');
+		if (items.length === 0) return false;
+
+		items.forEach((li: any, index: number) => {
+			this.addFootnote(state, li.id?.toLowerCase() || String(index + 1), li.cloneNode(true));
+		});
+
+		return true;
 	}
 
 	private trimLeadingWhitespace(parent: any): void {
@@ -775,9 +895,11 @@ class FootnoteHandler {
 				break;
 			}
 		}
+		// Trim whitespace left where the backref was. Punctuation is kept — a lone "."
+		// before the backref ends the footnote's last sentence, it isn't residue.
 		while (el.lastChild && el.lastChild.nodeType === 3) {
 			const text = el.lastChild.textContent;
-			if (/^[\s,.;]*$/.test(text)) {
+			if (/^\s*$/.test(text)) {
 				el.lastChild.remove();
 			} else {
 				break;
@@ -886,6 +1008,7 @@ class FootnoteHandler {
 
 	createFootnoteReference(footnoteNumber: string, refId: string): any {
 		const sup = this.doc.createElement('sup');
+		this.createdRefs.add(sup);
 		sup.id = refId;
 		const link = this.doc.createElement('a');
 		link.href = `#fn:${footnoteNumber}`;
@@ -1069,7 +1192,7 @@ class FootnoteHandler {
 	// Hidden aside footnotes linked by data-definition attribute
 	// Pattern: <span data-definition="id"><a href="#">*</a></span>
 	//          <aside style="display:none" id="id">content</aside>
-	collectHiddenAsideFootnotes(element: any): FootnoteCollection {
+	collectHiddenAsideFootnotes(element: any, firstNumber: number): FootnoteCollection {
 		const footnotes: FootnoteCollection = {};
 
 		const refs = Array.from(element.querySelectorAll('span[data-definition]')) as any[];
@@ -1080,7 +1203,7 @@ class FootnoteHandler {
 			asideMap.set(aside.id, aside);
 		});
 
-		let footnoteCount = 1;
+		let footnoteCount = firstNumber;
 
 		refs.forEach((ref: any) => {
 			const defId = ref.getAttribute('data-definition');
@@ -1108,12 +1231,46 @@ class FootnoteHandler {
 		return footnotes;
 	}
 
+	// LaTeXML (arXiv) keeps each footnote body in a hidden span.ltx_note_outer
+	// next to its marker. Replace each note with a reference to its body.
+	private collectLatexmlFootnotes(element: any, footnotes: FootnoteCollection): void {
+		let footnoteCount = nextFootnoteNumber(footnotes);
+		// LaTeXML gives each repeated \footnotemark its own id, so match repeats by mark and text
+		const seen = new Map<string, number>();
+		element.querySelectorAll('span.ltx_note.ltx_role_footnote').forEach((note: any) => {
+			const content = note.querySelector('.ltx_note_content')?.cloneNode(true);
+			if (!content) return;
+			content.querySelectorAll('.ltx_note_mark, .ltx_tag_note').forEach((label: any) => label.remove());
+			this.trimLeadingWhitespace(content);
+
+			const mark = note.querySelector('.ltx_note_mark')?.textContent?.trim() || '';
+			const key = `${mark}\n${content.textContent?.trim()}`;
+			const existing = seen.get(key);
+			if (existing !== undefined) {
+				const refId = this.makeRefId(String(existing), footnotes[existing].refs.length);
+				footnotes[existing].refs.push(refId);
+				note.replaceWith(this.createFootnoteReference(String(existing), refId));
+				return;
+			}
+			seen.set(key, footnoteCount);
+
+			footnotes[footnoteCount] = {
+				content,
+				originalId: note.id,
+				refs: [`fnref:${footnoteCount}`]
+			};
+
+			note.replaceWith(this.createFootnoteReference(String(footnoteCount), `fnref:${footnoteCount}`));
+			footnoteCount++;
+		});
+	}
+
 	standardizeFootnotes(element: any) {
 		const sidenotes = this.collectInlineSidenotes(element);
-		const footnotes = this.collectHiddenAsideFootnotes(element);
-		this.mergeFootnotes(footnotes, this.collectFootnotes(element));
-		this.mergeFootnotes(footnotes, this.collectSidenotesColumn(element));
-		this.mergeFootnotes(footnotes, this.collectAsideFootnotes(element));
+		const footnotes = this.collectHiddenAsideFootnotes(element, nextFootnoteNumber(sidenotes));
+		this.mergeFootnotes(footnotes, this.collectFootnotes(element), sidenotes);
+		this.mergeFootnotes(footnotes, this.collectSidenotesColumn(element), sidenotes);
+		this.mergeFootnotes(footnotes, this.collectAsideFootnotes(element), sidenotes);
 
 		const footnoteInlineReferences = element.querySelectorAll(FOOTNOTE_INLINE_REFERENCES);
 		const supGroups = new Map();
@@ -1125,6 +1282,7 @@ class FootnoteHandler {
 
 		footnoteInlineReferences.forEach((el: any) => {
 			if (!el || !el.parentNode) return;
+			if (this.createdRefs.has(el.closest('sup'))) return;
 
 			if (!el.textContent?.trim()) return;
 
@@ -1259,6 +1417,7 @@ class FootnoteHandler {
 		newList.id = 'footnotes';
 		const orderedList = this.doc.createElement('ol');
 		const allFootnotes = { ...sidenotes, ...footnotes };
+		this.collectLatexmlFootnotes(element, allFootnotes);
 
 		Object.entries(allFootnotes).forEach(([number, data]) => {
 			orderedList.appendChild(this.createFootnoteItem(parseInt(number), data.content, data.refs));

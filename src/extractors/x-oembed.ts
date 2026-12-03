@@ -3,6 +3,8 @@ import { ExtractorResult } from '../types/extractors';
 import { parseHTML, serializeHTML, escapeHtml } from '../utils/dom';
 import { buildContentHtml } from '../utils/comments';
 
+const FETCH_TIMEOUT_MS = 4000;
+
 interface OembedResponse {
 	html: string;
 	author_name: string;
@@ -130,6 +132,18 @@ export class XOembedExtractor extends BaseExtractor {
 	}
 
 	prefersAsync(): boolean {
+		// If the page DOM already contains rendered tweets, the sync DOM-based
+		// TwitterExtractor produces strictly richer output (the full thread plus
+		// replies) than oEmbed/FxTwitter, which return only the single main
+		// tweet. Defer to the DOM in that case, even when the document is
+		// detached (e.g. a cloned/parsed document, where defaultView !== window,
+		// as in a reader view). Only prefer the async network path when there is
+		// no rendered tweet content to read — e.g. a server-side fetch of X's JS
+		// shell.
+		if (this.document.querySelector('article[data-testid="tweet"]')) {
+			return false;
+		}
+
 		// Prefer async when not running in a browser window context.
 		const isBrowser = typeof window !== 'undefined' && this.document.defaultView == window;
 		return !isBrowser;
@@ -148,7 +162,7 @@ export class XOembedExtractor extends BaseExtractor {
 
 	private async extractOembed(): Promise<ExtractorResult> {
 		const oembedUrl = `https://publish.twitter.com/oembed?url=${encodeURIComponent(this.url)}&omit_script=true`;
-		const response = await this.fetch(oembedUrl);
+		const response = await this.fetch(oembedUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 
 		if (!response.ok) {
 			throw new Error(`oEmbed request failed: ${response.status}`);
@@ -215,6 +229,7 @@ export class XOembedExtractor extends BaseExtractor {
 			headers: {
 				'User-Agent': 'Mozilla/5.0 (compatible; Defuddle/1.0; +https://defuddle.md)',
 			},
+			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 		});
 
 		if (!response.ok) {

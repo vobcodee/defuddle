@@ -7,6 +7,7 @@ node_modules/
 dist/
 .wrangler/
 .dev.vars
+website/public/build/
 
 # ShipStudio metadata
 .shipstudio/
