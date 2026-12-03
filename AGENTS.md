@@ -48,7 +48,9 @@ This is the `vobcodee/defuddle` fork of `kepano/defuddle` (remote `upstream`). T
 2. Preserve the vercel/deployment-only settings from the fork — they have no upstream counterpart, so keep them on any conflict:
    - `docs/vercel-deployment.md` (Vercel deploy doc)
    - `pnpm-lock.yaml` (Vercel build uses pnpm; upstream ships only `package-lock.json`)
+   - `vercel.json`, `api/index.ts`, `public/.gitkeep` (API deployment to `defuddle-nexus`; upstream has none)
    - `.gitignore`: the `# ShipStudio metadata` / `.shipstudio/` lines — if `.gitignore` conflicts, union both sides.
+2b. If the merge changed `package.json`, regenerate `pnpm-lock.yaml` with `npx pnpm@10 import` (mirrors `package-lock.json`'s exact resolved versions). NEVER resolve fresh with `pnpm install --lockfile-only`: newer transitive picks (e.g. `css-select@7`, ESM-only) crash the Vercel function at cold start with `ERR_REQUIRE_ESM` while npm resolution (used by upstream CI) stays compatible.
 3. Verify after the merge:
    - `npm ci && npx vitest run` (root)
    - `cd website && npm ci && npx vitest run` (website tests fail with import errors until website deps are installed)
